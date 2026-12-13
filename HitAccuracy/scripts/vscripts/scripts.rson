@@ -1,0 +1,5 @@
+When: "CLIENT"
+Scripts:
+[
+    cl_hit_accuracy.gnut
+]

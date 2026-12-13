@@ -1,0 +1,1489 @@
+#if CLIENT
+global function ClientCodeCallback_HitAccuracy_ModInit
+
+// damage flags, copied from platform/scripts/codeconsts_client.txt (DF_EXPLOSION 2048, DF_MELEE 4096,
+// DF_DOOMED_HEALTH_LOSS 268435456) so this file has no compile time dependency on that file
+const int HA_DF_EXPLOSION = 2048
+const int HA_DF_MELEE = 4096
+const int HA_DF_DOOMED = 268435456
+
+// e1v1State of the 1v1 modes, copied as numbers from gamemodes/fs_tdm/sh_gamemode_fsdm.nut
+// (INVALID -1, CHARSELECT 0, PREMATCH 1, MATCH_START 2, WAITING 3, SEQUENCE 4, MATCHING 5,
+// RESTING 6, RECAP 7, SPECTATING 8). the enum itself only exists in the script set of flowstate
+// modes, so naming it here would fail to compile on a map that does not load those scripts
+const int HA_1V1_MATCH_START = 2
+const int HA_1V1_SEQUENCE = 4
+
+// how long a victim's health drop is ignored after a non gun damage event (melee finish, blast).
+// the game may apply that damage a frame or two after the callback, so a plain rebase is not enough
+const float HA_IGNORE_GRACE = 0.15
+
+// if the game state never reads as Playing on this map, unlock the round signals anyway once the
+// player has been alive this long inside the current client VM
+const float HA_UNLOCK_FALLBACK = 5.0
+
+// HAND EDITABLE polling rates, in seconds. the watcher itself still runs once per frame, because
+// shot detection reads the clip counter and a hit has to be settled on the frame it arrives; what
+// is throttled here is only work that is allowed to be a tick late.
+//   HA_SIGNAL_POLL   round signal net vars (FSDM state / 1v1 state / round timer) + net var unlock
+//   HA_TRIGGER_POLL  the hap_print / hap_reset console triggers
+//   HA_SETTINGS_POLL how often the convars are copied into the cached settings
+// a round boundary read up to one HA_SIGNAL_POLL late still settles the same round, and the popup
+// is driven by the pendingEnd slot (frame rate), not by these polls
+const float HA_SIGNAL_POLL = 0.05
+const float HA_TRIGGER_POLL = 0.1
+const float HA_SETTINGS_POLL = 1.0
+
+// Client-side, per-weapon hit rate: hits / shots.
+//
+//   shots : bullets the primary clip lost. one trigger pull on a shotgun costs one clip unit, so a
+//           pull is one shot no matter how many pellets it spawns.
+//   hits  : one per observed health drop on the enemy, attributed to the weapon that fired last
+//           inside the sampling window. a hit can never be counted unless that weapon still has an
+//           unused shot in this round, which is what keeps multi pellet weapons from going past
+//           100% and keeps damage from grenades / melee / other weapons out of the numbers.
+//
+// boundaries (a round ends on whichever of these happens first, and only once):
+//   DEATH          local player died
+//   FSDM_ROUND_END flowstate tdm rounds: the global net int FSDM_GameState leaves 0
+//  1V1_ROUND_END  1v1 modes: the local player's FS_1v1_PlayerState leaves MATCH_START / SEQUENCE,
+//                  which is what fires when a round is won without dying
+//   MATCH_END      eGameState left Playing for good (result screen / lobby)
+struct
+{
+	// current round
+	int roundNum = 0
+	float roundStartedAt = 0.0
+	bool roundActive = false
+	int rShots = 0
+	int rHits = 0
+	table<string, int> rWShots
+	table<string, int> rWHits
+
+	// multi pellet weapons are scored by damage, not by hit count, so they get their own tables and
+	// never share a percentage with the single shot ones (see HA_ShellFullDamage)
+	table<string, int> rWDmg
+	table<string, int> wMaxDrop
+
+	// whole match (sum of every round of this match, aggregated as totals, not averaged percents)
+	bool matchEnded = false
+	int mShots = 0
+	int mHits = 0
+	table<string, int> mWShots
+	table<string, int> mWHits
+	table<string, int> mWDmg
+
+	// victims under damage sampling (parallel arrays: ent / baseline hp / last hit time / weapon /
+	// ignore-until). parallel arrays instead of one table per victim on purpose: indexing a numeric
+	// array is what squirrel is fastest at, and this is walked once per frame
+	array<entity> watchEnt
+	array<int> watchBaseline
+	array<float> watchLastHit
+	array<string> watchWeapon
+	array<float> watchIgnoreUntil
+
+	// shot detection
+	entity lastWeapon = null
+	int lastClip = 0
+	string lastWeaponName = ""
+	string lastFiredWeapon = ""
+	float lastFiredTime = 0.0
+
+	// boundary detection
+	int lastGameState = -1
+
+	// round mode signals: flowstate tdm keeps a global net int, the 1v1 modes keep a per player one
+	int lastFsdm = -1
+	bool haveFsdm = false
+	int last1v1 = -1
+	bool seen1v1 = false
+
+	// global net vars are refused until the entity system is up; flipped once, then kept for the
+	// whole client VM so a round end that coincides with a game state change is still readable
+	bool netReady = false
+
+	// fallback unlock bookkeeping: "player has been alive for a while in this VM"
+	bool sawAlive = false
+	float firstAliveTime = 0.0
+
+	// flowstate round timer, used by the scenario / ctf style round modes
+	bool haveTimer = false
+	bool timerRunning = false
+
+	// a victim that reached 0 hp ends the duel; settled on the next frame from the watcher so the
+	// sampling loop can never re-enter the settlement while it is walking its arrays. both sides use
+	// this one slot: "KILL" = their health hit zero, "SELF_DOWN" = ours did
+	string pendingEnd = ""
+
+	// a hit may only consume shot credit that is still fresh, see HA_AddHit
+	int credit = 0
+	float creditLast = 0.0
+	string creditWeapon = ""
+
+	// liveness beacon (console readable, so it works even when printt is not visible)
+	int beat = 0
+	float nextBeat = 0.0
+
+	// cached convars: the window is consulted on every shot, every hit and every sample, and the
+	// debug / enabled flags are consulted on every damage callback, so they are read back once per
+	// HA_SETTINGS_POLL instead of once per use
+	bool enabled = true
+	bool debug = false
+	float window = 0.4
+	float nextSettingsAt = 0.0
+
+	// caches that are constant for the life of this client VM: weapon short names and the hand
+	// editable shell table, so neither a string slice nor a chain of string compares is repeated
+	table<string, string> shortNames
+	table<string, int> shellFull
+
+	// poll timers for the throttled work
+	float nextSignalPoll = 0.0
+	float nextTriggerPoll = 0.0
+} file
+
+// 插件入口（R5Reloaded 按约定名调用）。这里只做三件事：置探针、注册回调、拉起轮询线程。
+// 任何需要实体或全局 net var 的读取都不能放在这里，必须留到轮询线程并先过 HA_EntitiesReady 门
+void function ClientCodeCallback_HitAccuracy_ModInit()
+{
+	// 1 = entry point was reached, 2 = init finished. read it back from the console with hap_ready
+	SetConVarInt( "hap_ready", 1 )
+
+	// every convar is registered from mod.vdf before this runs, so the cache can be filled here
+	HA_RefreshSettings( Time() )
+
+	AddLocalPlayerDidDamageCallback( HA_OnDidDamage )
+	thread HA_Watcher()
+
+	// every engine hook is registered from its own thread, and only hooks that exist in the
+	// client script scope are used here; the watcher polls the same information as a fallback
+	thread HA_RegisterLifeCallbacks()
+	thread HA_RegisterGameStateCallbacks()
+
+	SetConVarInt( "hap_ready", 2 )
+	printt( "[HA] loaded" )
+}
+
+// 生命状态回调：死亡与重生。重生是本 build 上最可靠的回合边界（赢下 duel 后也会重生）
+void function HA_RegisterLifeCallbacks()
+{
+	AddCallback_OnYouDied( HA_OnYouDied )
+	AddCallback_OnYouRespawned( HA_OnYouRespawned )
+}
+
+// 游戏状态回调：逐个枚举显式注册。引擎的回调只能覆盖"已知会变化"的状态，
+// 所以状态转移同时还有一条每帧轮询兜底（两者共用 HA_ConsiderGameState 去重）
+void function HA_RegisterGameStateCallbacks()
+{
+	AddCallback_GameStateEnter( eGameState.Playing, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.SuddenDeath, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.WinnerDetermined, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.Epilogue, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.Postmatch, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.SwitchingSides, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.Prematch, HA_OnGameStateEnter )
+	AddCallback_GameStateEnter( eGameState.WaitingForPlayers, HA_OnGameStateEnter )
+}
+
+// flowstate round modes stay on eGameState.Playing for the whole match and end a round by moving a
+// networked int instead (FSDM_GameState: 0 = in progress, 1 = next round). a win therefore never
+// shows up as a game state change, which is why this second boundary signal exists.
+//
+// this used to run in its own thread, which cost a second coroutine resume, a second local player
+// lookup and three net var reads on every single frame; it is now part of the one watcher loop and
+// runs at HA_SIGNAL_POLL. the unlock rule is unchanged: the reads stay gated until the match has
+// clearly started, and the gate is then opened once for the whole client VM
+// 回合信号轮询的总调度：先用"实体门 + 一次性解锁"决定能不能读 net var，
+// 再依次查 FSDM 状态、1v1 状态、回合计时器。三个信号各自独立，缺一个不影响其它
+void function HA_PollRoundSignals( entity player, float now )
+{
+	// unlock the net var reads once: a round end can arrive together with a game state change, so
+	// testing the state every frame throws the transition away. the fallback covers maps where the
+	// game state never reads as Playing
+	if ( !file.netReady )
+	{
+		int gs = GetGameState()
+		bool byState = HA_StateIsActive( gs )
+		bool byAlive = file.sawAlive && now - file.firstAliveTime >= HA_UNLOCK_FALLBACK
+
+		if ( !byState && !byAlive )
+			return
+
+		file.netReady = true
+
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "net vars unlocked  reason=%s  gs=%s  aliveFor=%d",
+				byState ? "gamestate" : "alive_fallback", HA_StateName( gs ), int( now - file.firstAliveTime ) ) )
+	}
+
+	HA_PollFsdmState()
+	HA_Poll1v1State( player )
+	HA_PollRoundTimer()
+}
+
+// flowstate tdm style rounds: 0 = in progress, 1 = next round
+// flowstate TDM 回合信号：0 = 本回合进行中（开始新回合），非 0 = 进下一回合（结束回合）
+void function HA_PollFsdmState()
+{
+	int st = GetGlobalNetInt( "FSDM_GameState" )
+
+	if ( !file.haveFsdm )
+	{
+		file.haveFsdm = true
+		file.lastFsdm = st
+
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "fsdm round state watch start  fsdm=%d", st ) )
+
+		return
+	}
+
+	if ( st == file.lastFsdm )
+		return
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "fsdm round state %d -> %d", file.lastFsdm, st ) )
+
+	file.lastFsdm = st
+
+	if ( st == 0 )
+		HA_BeginRound( "FSDM_STATE" )
+	else
+		HA_EndRound( "FSDM_ROUND_END", true )
+}
+
+// 1v1 solo (mp_rr_arena_*) drives neither FSDM_GameState nor the round timer, and on this build
+// FS_1v1_PlayerState never reaches MATCH_START/SEQUENCE: the log shows only 5 and 3 while sitting
+// between duels. it does change at every duel transition though, so any change is used as a
+// boundary: the round that just ended is settled, and the next duel starts with fresh numbers. this
+// is the only signal that fires for a round you won without dying
+// 1v1 回合信号：本 build 上这个值从不到达 MATCH_START / SEQUENCE，只在两次 duel 之间来回跳，
+// 所以判定标准是"任何跳变都是边界"——先结算上一回合，再用干净的数字开下一回合。
+// 这是"没死就赢下回合"时唯一会响的信号
+void function HA_Poll1v1State( entity player )
+{
+	int st = player.GetPlayerNetInt( "FS_1v1_PlayerState" )
+
+	if ( file.last1v1 < 0 )
+	{
+		file.last1v1 = st
+
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "1v1 player state watch start  st=%d", st ) )
+
+		return
+	}
+
+	if ( st == file.last1v1 )
+		return
+
+	if ( HA_DebugOn() )
+	{
+		bool fighting = ( st == HA_1V1_MATCH_START || st == HA_1V1_SEQUENCE )
+		HA_Dbg( format( "1v1 player state %d -> %d  fight=%d", file.last1v1, st, fighting ? 1 : 0 ) )
+	}
+
+	file.last1v1 = st
+
+	if ( file.roundActive )
+		HA_EndRound( "1V1_STATE", true )
+
+	HA_BeginRound( "1V1_STATE" )
+}
+
+// scenario / ctf style round modes move the flowstate round timer instead: a positive value means
+// the round is running, an explicit -1 means it was cleared. 0 means "not set", which is ignored so
+// a timer that merely ran out cannot be mistaken for a round end
+// scenario / CTF 类回合信号：计时器 >0 表示回合在跑，明确 -1 表示被清空（回合结束），
+// 0 表示"还没设置"——忽略 0，避免一个自然走完的计时器被误判成回合结束
+void function HA_PollRoundTimer()
+{
+	float t = GetGlobalNetTime( "flowstate_DMRoundEndTime" )
+	bool running = t > 0.0
+
+	if ( !file.haveTimer )
+	{
+		file.haveTimer = true
+		file.timerRunning = running
+
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "round timer watch start  t=%d", int( t ) ) )
+
+		return
+	}
+
+	if ( running == file.timerRunning )
+		return
+
+	file.timerRunning = running
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "round timer running=%d  t=%d", running ? 1 : 0, int( t ) ) )
+
+	if ( running )
+		HA_BeginRound( "ROUND_TIMER" )
+	else if ( t < 0.0 )
+		HA_EndRound( "ROUND_TIMER_END", true )
+}
+
+// entity creation gate shared by everything that touches the game state or a global net var.
+// only the player entity is checked on purpose: it appears once the entity system is up, and it
+// keeps the gate itself free of any call that could have the same restriction
+// 实体门：只检查本地玩家实体是否有效。实体系统就绪后玩家实体才会出现，
+// 所以这个门本身不调用任何同样受"实体创建前不可用"限制的接口
+bool function HA_EntitiesReady()
+{
+	entity player = GetLocalClientPlayer()
+	return IsValid( player )
+}
+
+// a valid player alone is not enough for a global net var (ModInit runs right after SPAWN, before
+// FIRSTSNAP, and the accessor still refuses there), but requiring an active game state at read time
+// was wrong: a round end happens exactly while the game state is changing, so the gate closed on
+// the very frame the transition arrived. instead the switch is flipped once, the first time the
+// match is seen running, and never taken back inside the same client VM
+// net var 门：实体门之上再加 netReady。不能用"当前游戏状态是否 active"当条件——
+// 回合结束恰好发生在状态切换那一帧，那样写会把这次转换整个丢掉
+bool function HA_CanReadNetVars()
+{
+	if ( !HA_EntitiesReady() )
+		return false
+
+	return file.netReady
+}
+
+// ---------------------------------------------------------------- settings
+
+// convar -> cached field. every hot path below reads the field, so the cost of a convar lookup moved
+// from "per shot / per hit / per frame" to once per HA_SETTINGS_POLL second
+// convar -> 缓存字段：把 convar 查询的代价从"每次射击 / 每次命中 / 每帧"降到每 HA_SETTINGS_POLL 一次
+void function HA_RefreshSettings( float now )
+{
+	file.nextSettingsAt = now + HA_SETTINGS_POLL
+	file.enabled = GetConVarInt( "hap_enabled" ) != 0
+	file.debug = GetConVarInt( "hap_debug" ) != 0
+	file.window = float( GetConVarInt( "hap_window_ms" ) ) / 1000.0
+}
+
+// 下面三个开关：前两个读缓存字段（热路径每次都用），hap_min_shots 只在回合结算时用一次，所以现查
+bool function HA_Enabled()
+{
+	return file.enabled
+}
+
+bool function HA_DebugOn()
+{
+	return file.debug
+}
+
+int function HA_MinShots()
+{
+	return GetConVarInt( "hap_min_shots" )
+}
+
+// 调试打印的唯一出口：所有调试输出都必须先过这道门，否则关掉 hap_debug 就还有字符串拼接的开销
+void function HA_Dbg( string msg )
+{
+	if ( !HA_DebugOn() )
+		return
+
+	printt( "[HA][DBG] " + msg )
+}
+
+// ---------------------------------------------------------------- boundaries
+
+// "比赛正在进行"：只有这两个状态下计数才有意义
+bool function HA_StateIsActive( int gs )
+{
+	return gs == eGameState.Playing || gs == eGameState.SuddenDeath
+}
+
+// "比赛已结束"：结算 / 收尾 / 赛后 / 选图，进入其中任一状态就做整场汇总
+bool function HA_StateIsMatchOver( int gs )
+{
+	return gs == eGameState.WinnerDetermined || gs == eGameState.Epilogue || gs == eGameState.Postmatch || gs == eGameState.MapVoting
+}
+
+// 状态码 -> 可读名。只用于日志和诊断串，未命中的值原样打印成 unknown(N)
+string function HA_StateName( int gs )
+{
+	switch ( gs )
+	{
+		case eGameState.WaitingForCustomStart: return "WaitingForCustomStart"
+		case eGameState.WaitingForPlayers: return "WaitingForPlayers"
+		case eGameState.PickLoadout: return "PickLoadout"
+		case eGameState.Prematch: return "Prematch"
+		case eGameState.Playing: return "Playing"
+		case eGameState.SuddenDeath: return "SuddenDeath"
+		case eGameState.SwitchingSides: return "SwitchingSides"
+		case eGameState.WinnerDetermined: return "WinnerDetermined"
+		case eGameState.Epilogue: return "Epilogue"
+		case eGameState.Postmatch: return "Postmatch"
+		case eGameState.MapVoting: return "MapVoting"
+	}
+
+	return format( "unknown(%d)", gs )
+}
+
+// 引擎回调入口：只转调，所有判断都放在 HA_ConsiderGameState 里，保证回调与轮询走同一条路径
+void function HA_OnGameStateEnter()
+{
+	HA_ConsiderGameState( "callback" )
+}
+
+// 自己死了 = 本回合结束。注意只按"谁的血归零"打标签，不根据回调里的 killer 猜胜负
+void function HA_OnYouDied( entity attacker, float healthFrac, int damageSourceId, float recentHealthDamage )
+{
+	// labelled by whose health reached zero, not by who won: the callback itself carries the killer,
+	// but guessing "win/lose" from it is exactly the kind of inference that was wrong before
+	HA_EndRound( "SELF_DOWN", true )
+}
+
+// 重生 = 结束旧回合 + 开始新回合。0.5s 内的重复触发直接忽略，
+// 免得同一个重生回调被连发两次、把刚开的新回合又清成空回合
+void function HA_OnYouRespawned()
+{
+	// a respawn is the most reliable round boundary on this build: the log shows "round N start
+	// src=RESPAWN" at every duel start, including after a round you won without dying. a respawn
+	// within half a second of the last start is ignored so a double fired callback cannot wipe a
+	// freshly started round
+	if ( file.roundActive && Time() - file.roundStartedAt < 0.5 )
+		return
+
+	if ( file.roundActive )
+		HA_EndRound( "RESPAWN", true )
+
+	HA_BeginRound( "RESPAWN" )
+}
+
+// single entry point for both the engine callback and the per-frame fallback, so a state
+// transition is acted on exactly once even when both see it
+// 游戏状态转移的唯一处理点（引擎回调 + 每帧轮询都进这里，靠 lastGameState 去重）：
+// 离开比赛状态先结束回合，进入比赛状态再开回合，进入结束状态做整场汇总
+void function HA_ConsiderGameState( string source )
+{
+	int gs = GetGameState()
+	if ( gs == file.lastGameState )
+		return
+
+	int old = file.lastGameState
+	file.lastGameState = gs
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "gamestate %s -> %s (%s)", HA_StateName( old ), HA_StateName( gs ), source ) )
+
+	if ( file.roundActive && !HA_StateIsActive( gs ) )
+		HA_EndRound( "GAMESTATE", true )
+
+	if ( HA_StateIsMatchOver( gs ) )
+		HA_FinishMatch( "GAMESTATE" )
+	else if ( HA_StateIsActive( gs ) )
+		HA_BeginRound( "GAMESTATE" )
+}
+
+// 开一个新回合：roundActive 去重 + 已结束的比赛自动重置 + 清空本回合各表。
+// 注意 lastWeapon / lastClip 不会被清，否则换枪那一帧会凭空算出一批射击
+void function HA_BeginRound( string source )
+{
+	if ( !HA_Enabled() )
+		return
+
+	if ( file.roundActive )
+		return
+
+	// counting must not depend on the game state: on some maps it never reads as Playing, and the
+	// module then produced no numbers at all. the entity gate is the only precondition left
+	if ( !HA_EntitiesReady() )
+		return
+
+	if ( file.matchEnded )
+		HA_ResetMatch()
+
+	file.roundActive = true
+	file.roundNum++
+	file.roundStartedAt = Time()
+	file.rShots = 0
+	file.rHits = 0
+	file.rWShots.clear()
+	file.rWHits.clear()
+	file.rWDmg.clear()
+	file.lastWeapon = null
+	file.lastClip = 0
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "round %d start  src=%s  gs=%s  alive=%d  t=%d", file.roundNum, source,
+			HA_StateName( GetGameState() ), HA_AliveFlag(), int( file.roundStartedAt ) ) )
+}
+
+// 结束本回合：先吃掉采样表里还没结算的血量差，再自检、判空回合、最后输出。
+// 顺序不能反——先清采样表就会丢掉回合末尾那几滴血
+void function HA_EndRound( string reason, bool showPopup )
+{
+	if ( !file.roundActive )
+		return
+
+	file.roundActive = false
+	file.pendingEnd = ""
+
+	// pick up health drops that are already visible before the round's numbers are closed
+	HA_FlushAllWatch( Time() )
+	HA_ClearWatch()
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "round %d end  reason=%s  path=%s  gs=%s  alive=%d  t=%d  shots=%d  hits=%d",
+			file.roundNum, reason, HA_RoundEndPath(), HA_StateName( GetGameState() ), HA_AliveFlag(),
+			int( file.roundStartedAt ), file.rShots, file.rHits ) )
+
+	// the settlement may only ever print numbers belonging to this round; hits without shots can only
+	// come from data that leaked in from another round, so it is reported instead of displayed
+	if ( file.rHits > 0 && file.rShots <= 0 && HA_DebugOn() )
+		HA_Dbg( format( "INVARIANT_VIOLATION  round %d: hits=%d but shots=%d", file.roundNum, file.rHits, file.rShots ) )
+
+	if ( file.rShots <= 0 || file.rShots < HA_MinShots() )
+	{
+		// a round without a single shot is not a round: the 1v1 state bounces several times between
+		// duels and each bounce opened an empty round, which inflated the ROUND numbers (40 of 63
+		// rounds in the last log were empty). give the number back so it matches the duels played
+		if ( file.roundNum > 0 )
+			file.roundNum = file.roundNum - 1
+
+		return
+	}
+
+	HA_PrintRound( showPopup )
+}
+
+// which of the two respawn paths this round ended on, so the log can be lined up per round
+// 这次回合是"仍在比赛状态、靠重生直接开下一局"，还是"先退回大厅 / 结算屏"，只给日志对账用
+string function HA_RoundEndPath()
+{
+	if ( HA_StateIsActive( GetGameState() ) )
+		return "direct_respawn" // still playing: next round starts on respawn
+
+	return "gamestate_exit" // game state left the match, i.e. back to lobby / result screen first
+}
+
+// 当前是否存活，1/0 用于日志与诊断串（避免每处都写一遍 IsValid + IsAlive）
+int function HA_AliveFlag()
+{
+	entity player = GetLocalClientPlayer()
+	if ( IsValid( player ) && IsAlive( player ) )
+		return 1
+
+	return 0
+}
+
+// 整场结束：先收回仍在进行的回合（不弹窗，避免两个弹窗抢屏），再输出整场汇总
+void function HA_FinishMatch( string source )
+{
+	if ( file.matchEnded )
+		return
+
+	file.matchEnded = true
+
+	if ( file.roundActive )
+		HA_EndRound( "MATCH_END", false )
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "match end  src=%s  gs=%s  shots=%d  hits=%d",
+			source, HA_StateName( GetGameState() ), file.mShots, file.mHits ) )
+
+	HA_PrintMatch( true )
+}
+
+// 清空整场累计（比赛级表 + 回合编号）。新比赛开始时由 HA_BeginRound 自动调用
+void function HA_ResetMatch()
+{
+	file.matchEnded = false
+	file.mShots = 0
+	file.mHits = 0
+	file.mWShots.clear()
+	file.mWHits.clear()
+	file.mWDmg.clear()
+	file.wMaxDrop.clear()
+
+	file.roundNum = 0
+}
+
+// hap_reset 触发：整场累计 + 当前回合 + 采样表全清，并把回合状态置为"未开始"等下一个边界信号
+void function HA_ResetAll()
+{
+	HA_ResetMatch()
+	file.roundActive = false
+	file.rShots = 0
+	file.rHits = 0
+	file.rWShots.clear()
+	file.rWHits.clear()
+	HA_ClearWatch()
+
+	HA_Dbg( "counters reset from the console" )
+}
+
+// ---------------------------------------------------------------- shot counting
+
+// 射击检测：主手弹匣的减少量就是"扣了 n 次扳机"。换枪只重定基线——
+// 另一把枪的残弹和这一把无关，跨武器做差会凭空造出一批射击
+void function HA_PollShots( entity player, bool alive, float now )
+{
+	if ( !file.roundActive )
+		return
+
+	if ( !alive )
+		return
+
+	entity weapon = player.GetActiveWeapon( eActiveInventorySlot.mainHand )
+	if ( !IsValid( weapon ) )
+		return
+
+	if ( weapon != file.lastWeapon )
+	{
+		// weapon switch / pickup: only rebase, the clip of another gun says nothing about this one.
+		// the class name is taken here once, so a shot does not have to ask the engine again
+		file.lastWeapon = weapon
+		file.lastWeaponName = weapon.GetWeaponClassName()
+		file.lastClip = weapon.GetWeaponPrimaryClipCount()
+		return
+	}
+
+	int clip = weapon.GetWeaponPrimaryClipCount()
+	int delta = file.lastClip - clip
+	file.lastClip = clip
+
+	if ( delta <= 0 )
+		return
+
+	HA_AddShots( file.lastWeaponName, delta, now )
+}
+
+// 记一次射击：本回合 + 整场同时累加，刷新"最后开火的武器"，并给这把枪充值命中信用。
+// 一次扣扳机在霰弹上也只消耗 1 个弹匣单位，所以这里 bullets 是发数而不是弹丸数
+void function HA_AddShots( string weaponName, int bullets, float now )
+{
+	HA_EnsureWeapon( file.rWShots, file.rWHits, weaponName )
+	HA_EnsureWeapon( file.mWShots, file.mWHits, weaponName )
+
+	file.rWShots[ weaponName ] = file.rWShots[ weaponName ] + bullets
+	file.mWShots[ weaponName ] = file.mWShots[ weaponName ] + bullets
+	file.rShots = file.rShots + bullets
+	file.mShots = file.mShots + bullets
+
+	// damage from here on belongs to the gun that fired last, not to whatever is held later
+	file.lastFiredWeapon = weaponName
+	file.lastFiredTime = now
+
+	// credit for hits expires with the window, and it belongs to a single gun: shots fired long ago,
+	// or by another weapon, must not pay for a hit that lands now
+	if ( now - file.creditLast > file.window || weaponName != file.creditWeapon )
+		file.credit = 0
+
+	file.credit = file.credit + bullets
+	file.creditLast = now
+	file.creditWeapon = weaponName
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "shot  %s  +%d  round=%d/%d  credit=%d", HA_ShortName( weaponName ), bullets,
+			file.rWHits[ weaponName ], file.rWShots[ weaponName ], file.credit ) )
+}
+
+// 本语言里 t[k] = v 只能改已存在的键，新增键必须用 <- ，否则运行期抛
+// "The index ... does not exist"。所有统计表第一次写入前都先过这里，调用处才敢用 = 和 +=
+void function HA_EnsureIntKey( table<string, int> t, string key )
+{
+	if ( !( key in t ) )
+		t[ key ] <- 0
+}
+
+// 惰性建键：射击表和命中表必须同时存在同名键，后面的 += 才不会读到空值
+void function HA_EnsureWeapon( table<string, int> shots, table<string, int> hits, string weaponName )
+{
+	// 两张表各自补建，不再用"shots 有键就两张表都有键"的假设：否则 mWHits 先行建键时，
+	// 这里的 <- 会在已存在的键上再 newslot 一次而抛错
+	HA_EnsureIntKey( shots, weaponName )
+	HA_EnsureIntKey( hits, weaponName )
+}
+
+// ---------------------------------------------------------------- multi pellet weapons
+
+// HAND EDITABLE. full damage of ONE trigger pull of a multi pellet weapon = pellets x per pellet
+// damage. this number is the denominator of the damage based rate, so it must be a fixed value and
+// must not be learned from play (a rate over a learned maximum could never exceed 100%).
+//   mastiff         (mp_weapon_mastiff)        95
+//   shotgun  EVA-8  (mp_weapon_shotgun)        56
+//   energy_shotgun  (mp_weapon_energy_shotgun) 99   和平捍卫者
+// 类名对应关系（依据平台脚本）：
+//   mp_weapon_mastiff        = Mastiff     ui/menu_dev.nut:754/1211 "Shotgun: Mastiff" give mp_weapon_mastiff
+//   mp_weapon_shotgun        = EVA-8 Auto  ui/menu_dev.nut:751/1210 "Shotgun: EVA-8 Auto" give mp_weapon_shotgun
+//   mp_weapon_energy_shotgun = Peacekeeper ui/menu_dev.nut:753/1213 "Peacekeeper" give mp_weapon_energy_shotgun
+// 这三个数是用户给定的理论单次满伤，不从对局里学习（学出来的最大值会让命中率永远不超 100%）
+// 弹丸数 x 单弹丸伤害无法从脚本核实：weapons/mp_weapon_*.nut 只有逻辑，没有伤害数值
+// （伤害在武器设置 rpak 里），所以这三个分母只能手改 + 用日志校准
+// to correct one: play with hap_debug 1, read the "shell" line printed at round end, compare its
+// "max single sample" with the full value here, then edit the number in this function
+// 返回 0 表示"按单发武器统计"。参数是 GetWeaponClassName() 的返回值，平台上的类名形如
+// mp_weapon_mastiff，若这里的键匹配不到，该枪会被当单发武器算（用 hap_debug 的 shell 行核对）
+int function HA_ShellFullDamage( string weaponName )
+{
+	if ( weaponName == "mastiff" )
+		return 95
+
+	if ( weaponName == "shotgun" )
+		return 56
+
+	if ( weaponName == "energy_shotgun" )
+		return 99
+
+	return 0
+}
+
+// cached reader for the table above: the result is constant for the life of the client VM, and this
+// is asked on every sample and on every hit ("is this a multi pellet weapon?"), so the string
+// compares are done once per weapon name. edit HA_ShellFullDamage, then reload the mod / rejoin
+// 上表的缓存读法：结果在整个客户端 VM 生命周期内不变，而每次采样、每次命中都要问一次
+// "这是不是多弹丸武器"，所以字符串比较只做一次。改表后需要重载插件 / 重进对局
+int function HA_ShellFull( string weaponName )
+{
+	// GetWeaponClassName() 返回的是 mp_weapon_mastiff 这种全名，而上面的表用的是短名，
+	// 所以查表前先统一剥掉 mp_weapon_ 前缀（HA_ShortName 对短名原样返回，两种写法都能命中）。
+	// 这一步就是之前"霰弹完全没按伤害算"的根因：全名查短名表，永远匹配不上，于是回落到按次数
+	string key = HA_ShortName( weaponName )
+
+	if ( key in file.shellFull )
+		return file.shellFull[ key ]
+
+	int full = HA_ShellFullDamage( key )
+	file.shellFull[ key ] <- full
+
+	// 每把枪只打一次，直接看出这把枪走哪条口径
+	if ( full > 0 )
+		printt( format( "[HA] shell mode  weapon=%s  key=%s  full=%d", weaponName, key, full ) )
+	else if ( weaponName != "" )
+		printt( format( "[HA] shell miss  weapon=%s  key=%s (falls back to hit count)", weaponName, key ) )
+
+	return full
+}
+
+// damage a drop proved was dealt by a shell. the damage callback carries no damage value, so the
+// only source is the change of total health (health + shield) between two samples, i.e. the number
+// the debug line calls drop. a merged drop just adds more damage, which is fine for a damage rate
+// 霰弹伤害的唯一入口：一帧内多颗弹丸合并成一次下降也照单累加，
+// 同时记录"单次采样最大下降"，给手改表的校准行当参考值
+void function HA_AddShellDamage( string weaponName, int damage )
+{
+	if ( weaponName == "" || damage <= 0 )
+		return
+
+	HA_EnsureIntKey( file.rWDmg, weaponName )
+	HA_EnsureIntKey( file.mWDmg, weaponName )
+	HA_EnsureIntKey( file.wMaxDrop, weaponName )
+
+	file.rWDmg[ weaponName ] = file.rWDmg[ weaponName ] + damage
+	file.mWDmg[ weaponName ] = file.mWDmg[ weaponName ] + damage
+
+	if ( damage > file.wMaxDrop[ weaponName ] )
+		file.wMaxDrop[ weaponName ] = damage
+}
+
+// 伤害百分比的格式化。刻意不截断到 100%：超过 100% 说明采样里混进了非本武器的伤害，
+// 那是一个要看得见的污染信号，钳住只会把问题藏起来
+string function HA_DmgPct( int dealt, int maxDamage )
+{
+	if ( maxDamage <= 0 )
+		return "--"
+
+	return format( "%d%%", dealt * 100 / maxDamage )
+}
+
+// ---------------------------------------------------------------- hit counting
+
+// 记一次命中（单发武器口径），三道闸依次是：霰弹排除 -> 信用新鲜度 -> 本回合射击上限。
+// 任何一道不过就丢弃并打调试日志，绝不"猜"一次命中
+void function HA_AddHit( string weaponName, entity victim, float now )
+{
+	if ( weaponName == "" )
+		return
+
+	// multi pellet weapons are not scored by hit count: one shell that lands 6 of 8 pellets must not
+	// become one hit and must not eat a credit. their damage is scored by HA_AddShellDamage instead
+	if ( HA_ShellFull( weaponName ) > 0 )
+		return
+
+	// a hit has to be paid for by a shot that is still fresh. this is what keeps ability damage,
+	// damage over time, falling damage or anything else the enemy takes from eating shot credit
+	// that was already spent on misses
+	if ( now - file.creditLast > file.window || file.credit <= 0 )
+	{
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "hit ignored  %s  %s  (no fresh shot credit, credit=%d)",
+				HA_ShortName( weaponName ), victim.GetPlayerName(), file.credit ) )
+
+		return
+	}
+
+	// hard ceiling on top: a weapon can never land more hits than it fired shots this round
+	if ( !( weaponName in file.rWShots ) || file.rWShots[ weaponName ] <= file.rWHits[ weaponName ] )
+	{
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "hit ignored  %s  %s  (round shot budget already used up %d/%d)",
+				HA_ShortName( weaponName ), victim.GetPlayerName(),
+				file.rWHits[ weaponName ], file.rWShots[ weaponName ] ) )
+
+		return
+	}
+
+	file.credit = file.credit - 1
+
+	HA_EnsureIntKey( file.rWHits, weaponName )
+	HA_EnsureIntKey( file.mWHits, weaponName )
+
+	file.rWHits[ weaponName ] = file.rWHits[ weaponName ] + 1
+	file.rHits = file.rHits + 1
+
+	HA_EnsureWeapon( file.mWShots, file.mWHits, weaponName )
+	file.mWHits[ weaponName ] = file.mWHits[ weaponName ] + 1
+	file.mHits = file.mHits + 1
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "hit   %s  %s  hits/shots=%d/%d  acc=%s  credit=%d",
+			HA_ShortName( weaponName ), victim.GetPlayerName(),
+			file.rWHits[ weaponName ], file.rWShots[ weaponName ],
+			HA_Pct( file.rWHits[ weaponName ], file.rWShots[ weaponName ] ), file.credit ) )
+}
+
+// ---------------------------------------------------------------- damage sampling
+
+// 伤害回调本体：先过滤（自杀 / 队友 / 爆炸 / 近战 / 判死扣血），再计命中，最后登记或刷新受害者采样基线。
+// 传进这个函数的伤害事件不携带伤害数值，所以这里只处理"打中了没有"，具体数值由血量差推算
+void function HA_OnDidDamage( entity attacker, entity victim, vector damagePosition, int damageType )
+{
+	// the round flag is a field read, the enabled flag a cached convar: check the cheap one first so
+	// a stray damage event outside a round costs one compare
+	if ( !file.roundActive || !HA_Enabled() )
+		return
+
+	if ( !IsValid( victim ) || !victim.IsPlayer() )
+		return
+
+	// self damage and team damage never belong in the numbers (1v1 has no team, this is just safe)
+	if ( victim == attacker )
+		return
+
+	if ( victim.GetTeam() == attacker.GetTeam() )
+		return
+
+	// one clock read and one attribution lookup for the whole callback: this used to ask both twice
+	float now = Time()
+
+	// explosions, melee and doomed health loss are not gun hits; letting them in was one of the
+	// reasons the rate read high, because a grenade thrown right after a burst could eat the
+	// remaining shot credit. the bits are flags, so a bullet hit never carries them
+	if ( ( damageType & HA_DF_EXPLOSION ) != 0 || ( damageType & HA_DF_MELEE ) != 0 || ( damageType & HA_DF_DOOMED ) != 0 )
+	{
+		// melee / blast is not a gun hit and must not spend shot credit. if the victim is being
+		// sampled anyway, mute its drops for a moment: the game may apply that damage one or two
+		// frames after this callback, and a plain rebase would still let it be counted as a gun hit
+		int j = HA_FindWatch( victim )
+		if ( j >= 0 )
+		{
+			file.watchBaseline[ j ] = HA_PlayerHP( victim )
+			file.watchIgnoreUntil[ j ] = now + HA_IGNORE_GRACE
+		}
+
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "damage ignored  %s  type=%d (melee/blast, not a gun hit)", victim.GetPlayerName(), damageType ) )
+
+		return
+	}
+
+	string weaponName = HA_AttributionWeapon( now )
+
+	// count the hit right here, one per callback: this is per bullet, so it also covers the killing
+	// shot that a health sample taken one frame later would already miss. the victim entity is
+	// passed instead of its name, so GetPlayerName() only runs when the debug line is printed
+	HA_AddHit( weaponName, victim, now )
+
+	int i = HA_FindWatch( victim )
+	if ( i < 0 )
+	{
+		HA_AddWatch( victim, weaponName, now )
+		return
+	}
+
+	// a second hit on a victim we already sample: close what already landed before rebasing,
+	// otherwise two hits inside one frame would only ever count the later one
+	HA_FlushWatch( i, now )
+
+	file.watchBaseline[ i ] = HA_PlayerHP( victim )
+	file.watchLastHit[ i ] = now
+	file.watchWeapon[ i ] = weaponName
+
+	if ( HA_DebugOn() )
+		HA_Dbg( format( "hit event  %s  total(pre)=%d  weapon=%s", victim.GetPlayerName(),
+			file.watchBaseline[ i ], HA_ShortName( weaponName ) ) )
+}
+
+// the weapon a drop is credited to: the one that fired last inside the window, so switching guns
+// mid fight cannot move damage onto the gun that happens to be in hand when it lands
+// 归因：窗口内最后开火的那把枪优先；窗口外或没开过火才退回当前手持武器。
+// 这样中途换枪不会把伤害挪到"落下时手里正好拿着"的那把枪上
+string function HA_AttributionWeapon( float now )
+{
+	if ( file.lastFiredWeapon != "" && now - file.lastFiredTime <= file.window )
+		return file.lastFiredWeapon
+
+	return HA_ActiveWeaponName()
+}
+
+// 兜底取"当前主手武器类名"，取不到时返回 unknown，
+// 这样归因失败最多是名字难看，不会让整条采样链断掉
+string function HA_ActiveWeaponName()
+{
+	entity player = GetLocalClientPlayer()
+	if ( !IsValid( player ) )
+		return "unknown"
+
+	entity weapon = player.GetActiveWeapon( eActiveInventorySlot.mainHand )
+	if ( !IsValid( weapon ) )
+		return "unknown"
+
+	return weapon.GetWeaponClassName()
+}
+
+// 在采样表里按实体线性查下标，找不到返回 -1（表里最多一到两个敌人，线性查找比建映射便宜）
+int function HA_FindWatch( entity ent )
+{
+	for ( int i = 0; i < file.watchEnt.len(); i++ )
+	{
+		if ( file.watchEnt[ i ] == ent )
+			return i
+	}
+
+	return -1
+}
+
+// 新登记一个受害者：5 个并行数组必须同长度、同下标对齐，这是整张采样表的隐含约束
+void function HA_AddWatch( entity victim, string weaponName, float now )
+{
+	file.watchEnt.append( victim )
+	file.watchBaseline.append( HA_PlayerHP( victim ) )
+	file.watchLastHit.append( now )
+	file.watchWeapon.append( weaponName )
+	file.watchIgnoreUntil.append( 0.0 )
+
+	if ( HA_DebugOn() )
+	{
+		int last = file.watchEnt.len() - 1
+		HA_Dbg( format( "hit event  %s  total(pre)=%d  weapon=%s", victim.GetPlayerName(),
+			file.watchBaseline[ last ], HA_ShortName( weaponName ) ) )
+	}
+}
+
+// swap-remove: the entry that is dropped is overwritten by the last one, so all five arrays do one
+// move and one pop instead of an in place shift each. the walker runs backwards, so an element that
+// moves into a slot it was already visited from is never sampled twice
+// 交换删除：用最后一个元素覆盖待删槽位再 pop，5 个数组各一次赋值 + 一次删除。
+// 配合倒序遍历，被移进已访问槽位的元素不会被重复采样
+void function HA_RemoveWatch( int i )
+{
+	int last = file.watchEnt.len() - 1
+
+	if ( i != last )
+	{
+		file.watchEnt[ i ] = file.watchEnt[ last ]
+		file.watchBaseline[ i ] = file.watchBaseline[ last ]
+		file.watchLastHit[ i ] = file.watchLastHit[ last ]
+		file.watchWeapon[ i ] = file.watchWeapon[ last ]
+		file.watchIgnoreUntil[ i ] = file.watchIgnoreUntil[ last ]
+	}
+
+	file.watchEnt.remove( last )
+	file.watchBaseline.remove( last )
+	file.watchLastHit.remove( last )
+	file.watchWeapon.remove( last )
+	file.watchIgnoreUntil.remove( last )
+}
+
+// 清空采样表：5 个数组必须一起清，留一个都会让下标错位
+void function HA_ClearWatch()
+{
+	file.watchEnt.clear()
+	file.watchBaseline.clear()
+	file.watchLastHit.clear()
+	file.watchWeapon.clear()
+	file.watchIgnoreUntil.clear()
+}
+
+// 每帧的采样推进：倒序遍历，先 flush（可能产生霰弹伤害或 KILL 事件），
+// 再根据返回值与超窗判定是否剔除该受害者
+void function HA_AttributeDamage( float now )
+{
+	int i = file.watchEnt.len() - 1
+
+	while ( i >= 0 )
+	{
+		// flush first, drop after: the sample that saw the victim die is the one that carries its
+		// last drop, so it has to be read before the entry goes away
+		bool keep = HA_FlushWatch( i, now )
+
+		if ( !keep || now - file.watchLastHit[ i ] > file.window )
+			HA_RemoveWatch( i )
+
+		i--
+	}
+}
+
+// 回合结算前的最后一次 flush：把还在采样窗口里的血量差一次性结清，
+// 否则回合末尾打出的那点伤害会跟着 ClearWatch 一起消失
+void function HA_FlushAllWatch( float now )
+{
+	for ( int i = 0; i < file.watchEnt.len(); i++ )
+		HA_FlushWatch( i, now )
+}
+
+// turns the health drop since the last sample into one hit for the attributed weapon. returns false
+// when the entry must be dropped from the watch table (victim gone or dead)
+// 采样核心：把"相对上次基线的血量变化"翻译成（霰弹）伤害，并判断这个 duel 是否已经结束。
+// 返回 false = 该条目应当从采样表移除（实体失效或血量归零）
+bool function HA_FlushWatch( int i, float now )
+{
+	entity victim = file.watchEnt[ i ]
+	if ( !IsValid( victim ) )
+		return false
+
+	// one health read for the whole call: the caller used to read it again right after this
+	int total = HA_PlayerHP( victim )
+
+	// right after a melee / blast event the drops belong to that event, not to a bullet
+	if ( now < file.watchIgnoreUntil[ i ] )
+	{
+		file.watchBaseline[ i ] = total
+		return IsAlive( victim )
+	}
+
+	int before = file.watchBaseline[ i ]
+
+	if ( total < before )
+	{
+		file.watchBaseline[ i ] = total
+
+		string weaponName = file.watchWeapon[ i ]
+
+		// sampling is diagnostics only now: how much the victim lost between two samples, so a
+		// suspicious number can still be traced back to the damage that produced it
+		if ( HA_DebugOn() )
+			HA_Dbg( format( "dmg   %s  %s  %d->%d  drop=%d", HA_ShortName( weaponName ),
+				victim.GetPlayerName(), before, total, before - total ) )
+
+		if ( HA_ShellFull( weaponName ) > 0 )
+			HA_AddShellDamage( weaponName, before - total )
+	}
+	else if ( total > before )
+	{
+		// healed or re-shielded while sampled: rebase, a heal is not a miss either
+		file.watchBaseline[ i ] = total
+	}
+
+	// the opponent is down: this duel is over right now, so it must be settled now instead of when
+	// the next round's signal shows up (that used to pop the previous round's numbers on top of a
+	// duel that had already started). first writer wins, so a double knock out is one settlement
+	if ( total <= 0 )
+	{
+		if ( file.roundActive && file.pendingEnd == "" )
+			file.pendingEnd = "KILL"
+
+		return false
+	}
+
+	return IsAlive( victim )
+}
+
+// total health of a PLAYER entity (health + shield). every entity in the watch table came through
+// the player filter in HA_OnDidDamage and the local client player is a player too, so the IsPlayer()
+// branch the old version had is gone: two engine reads per sample instead of three
+// 总血量 = 生命 + 护盾。采样表里只有玩家（进表前已过玩家过滤），所以这里不再判 IsPlayer()
+int function HA_PlayerHP( entity ent )
+{
+	return ent.GetHealth() + ent.GetShieldHealth()
+}
+
+// ---------------------------------------------------------------- reporting
+
+// 命中率格式化（整数百分比，不四舍五入）。shots 为 0 时输出 "--"，
+// 调用方必须已经用"总射击数 - 霰弹发数"换算出单发口径的 shots
+string function HA_Pct( int hits, int shots )
+{
+	if ( shots <= 0 )
+		return "--"
+
+	return format( "%d%%", hits * 100 / shots )
+}
+
+// 霰弹聚合值：每个函数只返回一个标量（int），绝不把运行时构造的 table 传出函数边界——
+// 那种字段是 var，参与算术编译期报错，显式 int() 又会因为"运行时已经是 int"报
+// Cannot cast type "int" to "int"。所有累加都在声明了类型的局部变量里完成。
+int function HA_ShellShots( table<string, int> shots )
+{
+	int total = 0
+
+	foreach ( name, fired in shots )
+	{
+		if ( fired > 0 && HA_ShellFull( name ) > 0 )
+			total += fired
+	}
+
+	return total
+}
+
+int function HA_ShellMax( table<string, int> shots )
+{
+	int total = 0
+
+	foreach ( name, fired in shots )
+	{
+		int full = HA_ShellFull( name )
+
+		if ( fired > 0 && full > 0 )
+			total += fired * full
+	}
+
+	return total
+}
+
+int function HA_ShellDealt( table<string, int> dmg )
+{
+	int total = 0
+
+	foreach ( name, dealt in dmg )
+		total += dealt
+
+	return total
+}
+
+// "每把枪一行"的文本：霰弹用伤害口径，单发武器用命中口径，两者不共用比例
+string function HA_WeaponLines( table<string, int> shots, table<string, int> hits, table<string, int> dmg, string sep )
+{
+	string lines = ""
+
+	foreach ( name, fired in shots )
+	{
+		if ( fired <= 0 )
+			continue
+
+		int full = HA_ShellFull( name )
+
+		int landed = 0
+		if ( name in hits )
+			landed = hits[ name ]
+
+		if ( lines != "" )
+			lines += sep
+
+		// the two metrics never share a line: a shell is scored by the damage it produced out of its
+		// full pellet damage (can pass 100%), a single shot weapon by hits out of trigger pulls
+		if ( full > 0 )
+		{
+			int dealt = 0
+			if ( name in dmg )
+				dealt = dmg[ name ]
+
+			lines += format( "%s   DMG %s   %d/%d   (%d shells)", HA_ShortName( name ),
+				HA_DmgPct( dealt, fired * full ), dealt, fired * full, fired )
+
+			continue
+		}
+
+		lines += format( "%s   %s   %d/%d", HA_ShortName( name ), HA_Pct( landed, fired ), landed, fired )
+	}
+
+	return lines
+}
+
+// calibration aid for the hand editable shell table above, debug only
+// 手改表的校准辅助（仅调试）：把"表里的满弹丸伤害"与"实测单次采样最大下降"并排打出来，
+// 两者差得多就说明表值需要改
+void function HA_DumpShellCalibration( table<string, int> shots )
+{
+	foreach ( name, fired in shots )
+	{
+		int full = HA_ShellFull( name )
+
+		if ( fired <= 0 || full <= 0 )
+			continue
+
+		int maxDrop = 0
+		if ( name in file.wMaxDrop )
+			maxDrop = file.wMaxDrop[ name ]
+
+		HA_Dbg( format( "shell  %s  full=%d  max single sample=%d  shells=%d",
+			HA_ShortName( name ), full, maxDrop, fired ) )
+	}
+}
+
+// 单回合输出：标题含回合号（公告队列按标题去重，标题不变的新弹窗会被静默丢弃），
+// 副标题只放单发口径，霰弹在下面单独一行，两者绝不混比例
+void function HA_PrintRound( bool showPopup )
+{
+	// 只接收标量：数值来自返回 int 的函数，文本来自返回 string 的函数，全程没有 var 参与
+	int shellShots = HA_ShellShots( file.rWShots )
+	int shellMax = HA_ShellMax( file.rWShots )
+	int shellDealt = HA_ShellDealt( file.rWDmg )
+	string lines = HA_WeaponLines( file.rWShots, file.rWHits, file.rWDmg, "\n" )
+
+	int gunShots = file.rShots - shellShots
+
+	string title = format( "ROUND %d   HIT %s", file.roundNum, HA_Pct( file.rHits, gunShots ) )
+	string head = format( "%d / %d single shot hits", file.rHits, gunShots )
+
+	if ( shellMax > 0 )
+		head += format( "\nDMG %s   %d/%d shell damage", HA_DmgPct( shellDealt, shellMax ), shellDealt, shellMax )
+
+	printt( "[HA] " + title )
+	printt( "[HA] " + head )
+	if ( lines != "" )
+		printt( lines )
+
+	if ( HA_DebugOn() )
+		HA_DumpShellCalibration( file.rWShots )
+
+	if ( showPopup )
+		HA_Popup( title, head + "\n" + lines )
+}
+
+// 整场输出：口径与单回合完全相同，但分子分母都是"各回合之和"，不是"各回合百分比的均值"，
+// 避免一回合打两枪和一回合打三十枪被等权
+void function HA_PrintMatch( bool showPopup )
+{
+	if ( file.mShots == 0 )
+	{
+		printt( "[HA] match: nothing counted yet" )
+		return
+	}
+
+	int shellShots = HA_ShellShots( file.mWShots )
+	int shellMax = HA_ShellMax( file.mWShots )
+	int shellDealt = HA_ShellDealt( file.mWDmg )
+	string lines = HA_WeaponLines( file.mWShots, file.mWHits, file.mWDmg, "\n" )
+
+	int gunShots = file.mShots - shellShots
+
+	string title = format( "MATCH AVG   HIT %s", HA_Pct( file.mHits, gunShots ) )
+	string head = format( "%d / %d single shot hits", file.mHits, gunShots )
+
+	if ( shellMax > 0 )
+		head += format( "\nDMG %s   %d/%d shell damage", HA_DmgPct( shellDealt, shellMax ), shellDealt, shellMax )
+
+	printt( "[HA] " + title )
+	printt( "[HA] " + head )
+	if ( lines != "" )
+		printt( lines )
+
+	if ( showPopup )
+		HA_Popup( title, head + "\n" + lines )
+}
+
+// 弹窗输出。公告必须"抢占"而不是"排队"：purge + 极高优先级让新弹窗直接替换屏幕上的旧弹窗，
+// 否则回合结束后要等上一条播完才显示，看起来就像弹窗迟到或者丢了
+void function HA_Popup( string title, string sub )
+{
+	entity player = GetLocalClientPlayer()
+	if ( !IsValid( player ) )
+		return
+
+	// the sweep style still goes through the announcement queue, and that queue is the reason a round
+	// that ended while the previous popup was still up showed up late or not at all: the new one waits
+	// for the old one to finish. purge + top priority makes this one replace whatever is on screen
+	// instead of queueing behind it, so what you read always belongs to the duel that just ended
+	AnnouncementData announcement = Announcement_Create( title )
+	Announcement_SetStyle( announcement, ANNOUNCEMENT_STYLE_SWEEP )
+	Announcement_SetDuration( announcement, float( GetConVarInt( "hap_popup_time" ) ) )
+	Announcement_SetHideOnDeath( announcement, false )
+	Announcement_SetSubText( announcement, sub )
+	Announcement_SetTitleColor( announcement, <1, 1, 1> )
+	Announcement_SetSoundAlias( announcement, "" )
+	Announcement_SetPurge( announcement, true )
+	Announcement_SetPriority( announcement, 9999 )
+
+	AnnouncementFromClass( player, announcement )
+}
+
+// cached: a weapon name is short-named on every report line and on every debug line, and the slice
+// used to be rebuilt each time
+// 显示用短名（去掉 mp_weapon_ 前缀）。只影响输出文本，内部统计键始终用完整类名，
+// 所以改变这里的规则不会影响任何计数
+string function HA_ShortName( string name )
+{
+	if ( name in file.shortNames )
+		return file.shortNames[ name ]
+
+	string short = name
+
+	if ( name == "" )
+		short = "unknown"
+	else if ( name.len() > 10 && name.slice( 0, 10 ) == "mp_weapon_" )
+		short = name.slice( 10 )
+
+	file.shortNames[ name ] <- short
+
+	return short
+}
+
+// ---------------------------------------------------------------- watcher
+
+// one loop for every poll. this used to be two threads (this one plus a per frame round signal
+// watcher), which meant two coroutine resumes per frame, two local player lookups and three net var
+// reads per frame no matter whether anything was happening
+//
+// the loop itself stays at frame rate on purpose: shot detection reads the primary clip and a hit is
+// settled in the damage callback, so both need the frame. everything that only has to be roughly on
+// time (console triggers, round signal net vars, convars) is behind its own timer below
+// 唯一的轮询线程。帧率上只保留两件必须跟帧的事（弹匣差检测射击、伤害回调里结算命中），
+// 其余按各自计时器降频：控制台触发 0.1s、回合信号 net var 0.05s、convar 缓存 1s。
+// 每帧只取一次本地玩家实体 / Time() / IsAlive，往下传参，避免同一帧重复调用引擎
+void function HA_Watcher()
+{
+	while ( true )
+	{
+		WaitFrame()
+
+		float now = Time()
+
+		// console triggers: two convar lookups, no reason to run them per frame
+		if ( now >= file.nextTriggerPoll )
+		{
+			file.nextTriggerPoll = now + HA_TRIGGER_POLL
+			HA_PollTriggers()
+		}
+
+		// the local player is the gate for every engine read below and it used to be fetched again by
+		// each of them; it is fetched once here and handed down
+		entity player = GetLocalClientPlayer()
+		if ( !IsValid( player ) )
+		{
+			// no player entity: drop both round signal baselines and start over later
+			file.haveFsdm = false
+			file.lastFsdm = -1
+			file.last1v1 = -1
+			continue
+		}
+
+		HA_Beat( now )
+
+		// round signals (net vars) at the poll rate instead of every frame
+		if ( now >= file.nextSignalPoll )
+		{
+			file.nextSignalPoll = now + HA_SIGNAL_POLL
+			HA_PollRoundSignals( player, now )
+		}
+
+		// one alive read for the whole frame: the life check and the shot poll both need it, and the
+		// engine state cannot change between them inside one frame
+		bool alive = IsAlive( player )
+
+		HA_ConsiderGameState( "poll" )
+		HA_PollLifeState( player, alive, now )
+		HA_AttributeDamage( now )
+		HA_PollShots( player, alive, now )
+
+		// settle a finished duel on this very frame: the popup then belongs to the round that just
+		// ended and can never appear while the next duel is already being fought
+		if ( file.pendingEnd != "" )
+		{
+			string why = file.pendingEnd
+			file.pendingEnd = ""
+			HA_EndRound( why, true )
+		}
+	}
+}
+
+// printt output does not always show up in the in-game console, so the watcher also publishes a
+// heartbeat and the current game state into convars: type hap_beat / hap_gs to read them back
+// 心跳：每秒把 beat 与当前游戏状态写进 convar（printt 不一定看得见，convar 一定读得到），
+// 顺带按 HA_SETTINGS_POLL 刷新一次 convar 缓存
+void function HA_Beat( float now )
+{
+	if ( now < file.nextBeat )
+		return
+
+	file.nextBeat = now + 1.0
+	file.beat++
+	SetConVarInt( "hap_beat", file.beat )
+	SetConVarInt( "hap_gs", GetGameState() )
+
+	if ( now >= file.nextSettingsAt )
+		HA_RefreshSettings( now )
+}
+
+// client scripts cannot register console commands, so the convar acts as the trigger
+// 控制台触发：客户端脚本注册不了控制台命令，所以把 hap_print / hap_reset 当按钮用，
+// 读到非 0 就执行动作并立刻写回 0，避免同一帧之后被重复触发
+void function HA_PollTriggers()
+{
+	if ( GetConVarInt( "hap_print" ) != 0 )
+	{
+		SetConVarInt( "hap_print", 0 )
+		HA_PrintReport()
+	}
+
+	if ( GetConVarInt( "hap_reset" ) != 0 )
+	{
+		SetConVarInt( "hap_reset", 0 )
+		HA_ResetAll()
+	}
+}
+
+// 手动诊断 dump（hap_print 1）：把"这台机器 / 这张图上三个回合信号到底长什么样"连同当前计数一起打出来，
+// 并弹窗——弹窗是不依赖日志文件的那条回传通道
+void function HA_PrintReport()
+{
+	int fsdm = -9
+	int onevone = -9
+	int timer = -9999
+
+	if ( HA_CanReadNetVars() )
+	{
+		fsdm = GetGlobalNetInt( "FSDM_GameState" )
+		timer = int( GetGlobalNetTime( "flowstate_DMRoundEndTime" ) )
+
+		entity target = GetLocalClientPlayer()
+		if ( !IsValid( target ) )
+			target = GetLocalViewPlayer()
+
+		if ( IsValid( target ) )
+			onevone = target.GetPlayerNetInt( "FS_1v1_PlayerState" )
+	}
+
+	string diag = format( "gs=%s  fsdm=%d  1v1=%d  rt=%d  netReady=%d  active=%d  alive=%d  beats=%d  roundId=%d  roundStart=%d  shots=%d  hits=%d",
+		HA_StateName( GetGameState() ), fsdm, onevone, timer, file.netReady ? 1 : 0,
+		file.roundActive ? 1 : 0, HA_AliveFlag(), file.beat, file.roundNum, int( file.roundStartedAt ),
+		file.rShots, file.rHits )
+
+	printt( "[HA] state  " + diag )
+
+	HA_PrintRound( false )
+	HA_PrintMatch( false )
+
+	// the popup is the one channel that needs no log file, so it is the fastest way to send back
+	// what the round signals actually look like on this map
+	HA_Popup( "HA DIAG", diag )
+}
+
+// 每帧检查自身状态：记录首次存活时间（给 net var 解锁兜底用），
+// 并在血量归零时把 SELF_DOWN 写进单槽 —— 与"对手血量归零"共用同一个结算入口
+void function HA_PollLifeState( entity player, bool alive, float now )
+{
+	// unlock bookkeeping for the signal fallback above: recorded once per client VM
+	if ( !file.sawAlive && alive )
+	{
+		file.sawAlive = true
+		file.firstAliveTime = now
+	}
+
+	if ( !file.roundActive || file.pendingEnd != "" )
+		return
+
+	// the frame level mirror of the opponent check: our own health (health + shield) at zero ends the
+	// round through the same pending slot, so both sides settle on the same frame instead of waiting
+	// for whichever callback happens to arrive first
+	if ( !alive || HA_PlayerHP( player ) <= 0 )
+		file.pendingEnd = "SELF_DOWN"
+}
+#endif

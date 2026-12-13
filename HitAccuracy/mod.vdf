@@ -1,0 +1,132 @@
+"mod"
+{
+	"name" "R5R Mod: HitAccuracy"
+	"id" "HitAccuracy"
+	"description" "Client-side per-weapon hit rate: hits / shots, round + match summary."
+	"version" "0.1"
+	"author" "me"
+
+	"ConVars"
+	{
+		"hap_enabled"
+		{
+			"helpText" "HitAccuracy counting enabled"
+			"flags" 		"ARCHIVE|RELEASE"
+
+			"Values"
+			{
+				"default"	"1"
+				"min" 		"0"
+				"max"		"1"
+			}
+		}
+		"hap_debug"
+		{
+			"helpText" "HitAccuracy: print every boundary decision / shot / damage sample to console"
+			"flags" 		"ARCHIVE|RELEASE"
+
+			"Values"
+			{
+				"default"	"0"
+				"min" 		"0"
+				"max"		"1"
+			}
+		}
+		"hap_window_ms"
+		{
+			"helpText" "HitAccuracy: how long (ms) a victim stays sampled after the last hit"
+			"flags" 		"ARCHIVE|RELEASE"
+
+			"Values"
+			{
+				"default"	"400"
+				"min" 		"0"
+				"max"		"5000"
+			}
+		}
+		"hap_popup_time"
+		{
+			"helpText" "HitAccuracy: summary popup duration in seconds"
+			"flags" 		"ARCHIVE|RELEASE"
+
+			"Values"
+			{
+				"default"	"6"
+				"min" 		"0"
+				"max"		"30"
+			}
+		}
+		"hap_min_shots"
+		{
+			"helpText" "HitAccuracy: rounds with fewer shots than this are not displayed"
+			"flags" 		"ARCHIVE|RELEASE"
+
+			"Values"
+			{
+				"default"	"1"
+				"min" 		"0"
+				"max"		"1000"
+			}
+		}
+		"hap_print"
+		{
+			"helpText" "HitAccuracy: set to 1 to dump current round + match numbers to the console (auto resets)"
+			"flags" 		"RELEASE"
+
+			"Values"
+			{
+				"default"	"0"
+				"min" 		"0"
+				"max"		"1"
+			}
+		}
+		"hap_reset"
+		{
+			"helpText" "HitAccuracy: set to 1 to reset the counters from the console (auto resets)"
+			"flags" 		"RELEASE"
+
+			"Values"
+			{
+				"default"	"0"
+				"min" 		"0"
+				"max"		"1"
+			}
+		}
+		"hap_ready"
+		{
+			"helpText" "HitAccuracy: 0 = mod entry point never ran, 1 = entry point reached, 2 = init finished"
+			"flags" 		"RELEASE"
+
+			"Values"
+			{
+				"default"	"0"
+				"min" 		"0"
+				"max"		"2"
+			}
+		}
+		"hap_beat"
+		{
+			"helpText" "HitAccuracy: watcher heartbeat, increases once per second while the mod loop is alive"
+			"flags" 		"RELEASE"
+
+			"Values"
+			{
+				"default"	"0"
+				"min" 		"0"
+				"max"		"100000"
+			}
+		}
+		"hap_gs"
+		{
+			"helpText" "HitAccuracy: last game state the watcher saw (eGameState index)"
+			"flags" 		"RELEASE"
+
+			"Values"
+			{
+				"default"	"0"
+				"min" 		"0"
+				"max"		"99"
+			}
+		}
+	}
+}
